@@ -1,14 +1,14 @@
 #!/bin/bash
 #SBATCH --partition=compute
-#SBATCH --time=96:00:00
+#SBATCH --time=1:00:00
 #SBATCH --job-name=str1_sub2_guassian_CAE
 #SBATCH --output=/flash/PaoU/seann/fmri-edm-ccm/scripts/str1_sub2_CAE_detrend_gaussian_%A-%a.out
 #SBATCH --mem=64G
 #SBATCH --cpus-per-task=16
 #SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=se-wang@oist.jp
-#SBATCH --array=0
-# 0-59 corresponds to 12 categories * 5 window sizes (default: includes 0.0 baseline). Adjust if you change lists below.
+#SBATCH --array=0-12
+# With defaults below: 12 categories * 1 smoothing window (0.0 baseline only).
 set -euo pipefail
 
 PROJECT_ROOT=/flash/PaoU/seann/fmri-edm-ccm
@@ -53,7 +53,7 @@ STORY=wheretheressmoke #myfirstdaywiththeyankees #life #howtodraw #souls #odetos
 BOLD_RUN=${BOLD_RUN:-run-3}
 TARGET_LIST=(cat_abstract cat_temporal cat_professional cat_visual cat_violent cat_tactile cat_communal cat_mental cat_numeric cat_emotional cat_social cat_locational)
 #TARGET_LIST=(cat_social cat_emotional)
-WINDOW_OPTIONS=(${WINDOW_OPTIONS:-0.0 10.0 20.0 30.0 40.0})
+WINDOW_OPTIONS=(${WINDOW_OPTIONS:-0.0})
 
 TASK_ID=${SLURM_ARRAY_TASK_ID:-0}
 NUM_TARGETS=${#TARGET_LIST[@]}
@@ -76,8 +76,9 @@ export WINDOW_START=${WINDOW_START:-0.0}
 export WINDOW_STOP=${WINDOW_STOP:-1.25}
 export WINDOW_STEP=${WINDOW_STEP:-0.25}
 export METHODS="${METHODS:-gaussian}" #moving_average gaussian
+export CONTEXT_WINDOWS="${CONTEXT_WINDOWS:-40.0}" # 5s context-window scoring (pre-score pooling)
 export MAX_PREDICTORS=${MAX_PREDICTORS:-90}
-export FMRI_SPACE=${FMRI_SPACE:-voxel}          # roi | voxel
+export FMRI_SPACE=${FMRI_SPACE:-roi}          # roi | voxel
 export NO_LAG_PREDICTORS=${NO_LAG_PREDICTORS:-true}
 export USE_CONCAT=${USE_CONCAT:-false} #true or false
 export CONCAT_MANIFEST=${CONCAT_MANIFEST:-}
@@ -105,7 +106,7 @@ FIGS_STORY_DIR_RUN=${FIGS_STORY_DIR}
 if [[ -n "${BOLD_RUN}" ]]; then
     FIGS_STORY_DIR_RUN="${FIGS_STORY_DIR}/${BOLD_RUN}"
 fi
-export FEATURES_EVAL_BASE="features_new_day26_eval_cli_90_detrend_gaussian${SELECTION_TAG}/${FIGS_STORY_DIR_RUN}/${TARGET_SAFE}"
-export FIGS_BASE="figs_new/${SUBJECT}/${FIGS_STORY_DIR_RUN}/day26_smoothing_cli_MDE90step_detrend_gaussian_${SELECTION_TAG}/${TARGET_SAFE}"
+export FEATURES_EVAL_BASE="features_context_scoring${SELECTION_TAG}/${FIGS_STORY_DIR_RUN}/${TARGET_SAFE}"
+export FIGS_BASE="figs_new/${SUBJECT}/${FIGS_STORY_DIR_RUN}/context_smoothing_${SELECTION_TAG}/${TARGET_SAFE}"
 
 bash "${PROJECT_ROOT}/scripts/run_day26_smoothing.sh"

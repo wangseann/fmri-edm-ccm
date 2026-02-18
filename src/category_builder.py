@@ -276,6 +276,7 @@ def generate_category_time_series(
     embedding_backend: EmbeddingBackend,
     save_outputs: bool = True,
     word_events: Optional[Sequence[tuple[str, float, float]]] = None,
+    context_scoring_seconds: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Generate category time series using a pluggable embedding backend (e.g., LLM).
@@ -355,6 +356,9 @@ def generate_category_time_series(
     seconds_bin_width = float(seconds_bin_width)
     if seconds_bin_width <= 0:
         raise ValueError("seconds_bin_width must be positive.")
+    context_scoring_seconds = max(0.0, float(context_scoring_seconds))
+    context_bins = int(np.ceil(context_scoring_seconds / seconds_bin_width)) if context_scoring_seconds > 0 else 1
+    context_bins = max(1, context_bins)
     smoothing_method = str(smoothing_method or "moving_average").lower()
     gaussian_sigma_seconds = gaussian_sigma_seconds if gaussian_sigma_seconds not in (None, "") else None
     smoothing_pad = str(smoothing_pad or "edge").lower()
@@ -412,6 +416,7 @@ def generate_category_time_series(
         category_columns,
         category_score_method,
         index_name="bin_index",
+        context_bins=context_bins,
     )
     canonical_values_raw = canonical_matrix.copy()
     smoothing_kernel = build_smoothing_kernel(
@@ -526,6 +531,11 @@ def generate_category_time_series(
         "pad_mode": smoothing_pad,
         "bin_width_seconds": seconds_bin_width,
     }
+    context_scoring_meta = {
+        "seconds": float(context_scoring_seconds),
+        "bins": int(context_bins),
+        "effective_seconds": float(context_bins * seconds_bin_width),
+    }
 
     return {
         "subject": subject,
@@ -547,6 +557,7 @@ def generate_category_time_series(
         "canonical_edges": canonical_edges,
         "tr_edges": tr_edges,
         "smoothing": smoothing_meta,
+        "context_scoring": context_scoring_meta,
         "output_root": output_root,
         "canonical_root": canonical_root,
         "trimmed_df": trimmed_df,

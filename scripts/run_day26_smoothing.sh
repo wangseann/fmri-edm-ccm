@@ -15,6 +15,7 @@ FEATURES_EVAL_BASE=${FEATURES_EVAL_BASE:-features_day26_concat_test}
 FIGS_BASE=${FIGS_BASE:-}
 METHODS=${METHODS:-gaussian moving_average}
 WINDOWS=${WINDOWS:-}
+CONTEXT_WINDOWS=${CONTEXT_WINDOWS:-0.0}
 USE_CONCAT=${USE_CONCAT:-true}
 CONCAT_MANIFEST=${CONCAT_MANIFEST:-}
 CONCAT_STORY_LABEL=${CONCAT_STORY_LABEL:-all_stories}
@@ -64,6 +65,10 @@ fi
 
 if [[ -n "${WINDOWS}" ]]; then
     CMD+=(--windows ${WINDOWS})
+fi
+
+if [[ -n "${CONTEXT_WINDOWS}" ]]; then
+    CMD+=(--context-windows ${CONTEXT_WINDOWS})
 fi
 
 if [[ -n "${LIB_SIZES:-}" ]]; then

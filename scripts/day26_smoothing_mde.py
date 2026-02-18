@@ -321,6 +321,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--window-stop", type=float, default=1.25)
     parser.add_argument("--window-step", type=float, default=0.25)
     parser.add_argument("--windows", type=float, nargs="*", default=None, help="Explicit smoothing windows (seconds).")
+    parser.add_argument(
+        "--context-windows",
+        type=float,
+        nargs="*",
+        default=None,
+        help="Explicit causal context windows for pre-score pooling (seconds). Use 0.0 for instantaneous scoring.",
+    )
     parser.add_argument("--methods", nargs="*", default=["gaussian", "moving_average"], help="Smoothing methods to include.")
     parser.add_argument("--ccm-samples", type=int, default=10, help="Number of CCM bootstrap samples per library size (MDE sample argument).")
     parser.add_argument("--features-eval-base", type=Path, default=Path("features_day26_eval_cli"))
@@ -450,6 +457,7 @@ def build_configs(
     seconds_bin_width: float,
     temporal_weighting: str,
     override_windows: List[float] | None,
+    context_windows: List[float] | None,
 ) -> List[Dict[str, Any]]:
     start = max(0.0, start)
     stop = max(start, stop)
@@ -459,52 +467,61 @@ def build_configs(
         windows = sorted({round(float(val), 6) for val in override_windows if float(val) >= 0.0})
     else:
         windows = np.round(np.arange(start, stop + 1e-9, step), 6)
+    if context_windows:
+        context_values = sorted({round(float(val), 6) for val in context_windows if float(val) >= 0.0})
+    else:
+        context_values = [0.0]
     configs: List[Dict[str, Any]] = []
 
-    for seconds in windows:
-        # Allow explicit 0.0 to request the baseline; otherwise skip.
-        if math.isclose(seconds, 0.0):
-            configs.append(
-                {
-                    "name": "none_0p00",
-                    "smoothing_seconds": 0.0,
-                    "method": "moving_average",
-                    "gaussian_sigma_seconds": None,
-                    "pad_mode": "edge",
-                    "seconds_bin_width": seconds_bin_width,
-                    "temporal_weighting": temporal_weighting,
-                }
-            )
-            continue
-        tag = f"{seconds:.2f}".replace(".", "p")
-        for method in methods:
-            method_lower = method.lower()
-            if method_lower == "gaussian":
+    for context_seconds in context_values:
+        context_tag = f"ctx_{context_seconds:.2f}".replace(".", "p")
+        for seconds in windows:
+            # Allow explicit 0.0 to request the baseline; otherwise skip.
+            if math.isclose(seconds, 0.0):
                 configs.append(
                     {
-                        "name": f"gauss_{tag}",
-                        "smoothing_seconds": seconds,
-                        "method": "gaussian",
-                        "gaussian_sigma_seconds": seconds * 0.5,
-                        "pad_mode": "reflect",
-                        "seconds_bin_width": seconds_bin_width,
-                        "temporal_weighting": temporal_weighting,
-                    }
-                )
-            elif method_lower in {"moving_average", "movavg"}:
-                configs.append(
-                    {
-                        "name": f"movavg_{tag}",
-                        "smoothing_seconds": seconds,
+                        "name": f"{context_tag}_none_0p00",
+                        "smoothing_seconds": 0.0,
                         "method": "moving_average",
                         "gaussian_sigma_seconds": None,
                         "pad_mode": "edge",
                         "seconds_bin_width": seconds_bin_width,
                         "temporal_weighting": temporal_weighting,
+                        "context_scoring_seconds": float(context_seconds),
                     }
                 )
-            else:
-                warnings.warn(f"Skipping unknown smoothing method '{method}'.")
+                continue
+            tag = f"{seconds:.2f}".replace(".", "p")
+            for method in methods:
+                method_lower = method.lower()
+                if method_lower == "gaussian":
+                    configs.append(
+                        {
+                            "name": f"{context_tag}_gauss_{tag}",
+                            "smoothing_seconds": seconds,
+                            "method": "gaussian",
+                            "gaussian_sigma_seconds": seconds * 0.5,
+                            "pad_mode": "reflect",
+                            "seconds_bin_width": seconds_bin_width,
+                            "temporal_weighting": temporal_weighting,
+                            "context_scoring_seconds": float(context_seconds),
+                        }
+                    )
+                elif method_lower in {"moving_average", "movavg"}:
+                    configs.append(
+                        {
+                            "name": f"{context_tag}_movavg_{tag}",
+                            "smoothing_seconds": seconds,
+                            "method": "moving_average",
+                            "gaussian_sigma_seconds": None,
+                            "pad_mode": "edge",
+                            "seconds_bin_width": seconds_bin_width,
+                            "temporal_weighting": temporal_weighting,
+                            "context_scoring_seconds": float(context_seconds),
+                        }
+                    )
+                else:
+                    warnings.warn(f"Skipping unknown smoothing method '{method}'.")
     return configs
 
 
@@ -592,6 +609,7 @@ def ensure_concat_manifest(
                     gaussian_sigma_seconds=None,
                     smoothing_pad="edge",
                     seconds_bin_width=seconds_bin_width_default,
+                    context_scoring_seconds=0.0,
                     features_root=features_root,
                     paths=paths_cfg,
                     TR=TR,
@@ -818,7 +836,14 @@ def main() -> None:
 
     run_suffix = f" ({bold_run})" if bold_run else ""
     configs = build_configs(
-        args.window_start, args.window_stop, args.window_step, args.methods, seconds_bin_width_default, temporal_weighting_default, args.windows
+        args.window_start,
+        args.window_stop,
+        args.window_step,
+        args.methods,
+        seconds_bin_width_default,
+        temporal_weighting_default,
+        args.windows,
+        args.context_windows,
     )
     print(f"Configured {len(configs)} smoothing settings for {subject}/{story}{run_suffix}.")
 
@@ -844,8 +869,13 @@ def main() -> None:
         pad_mode = cfg_item.get("pad_mode", "edge")
         seconds_bin_width = float(cfg_item.get("seconds_bin_width", seconds_bin_width_default))
         temporal_weighting = str(cfg_item.get("temporal_weighting", temporal_weighting_default))
+        context_scoring_seconds = float(cfg_item.get("context_scoring_seconds", 0.0))
+        if use_concat and context_scoring_seconds > 0:
+            raise ValueError("Context scoring windows >0 are not yet supported with --use-concat.")
 
-        print(f"\n=== {cfg_name}: method={smoothing_method} window={smoothing_seconds:.2f}s ===")
+        print(
+            f"\n=== {cfg_name}: context={context_scoring_seconds:.2f}s method={smoothing_method} window={smoothing_seconds:.2f}s ==="
+        )
 
         config_features_root = ensure_dir(features_eval_base / safe_name)
         cache_root = ensure_dir(config_features_root / "cache")
@@ -904,6 +934,7 @@ def main() -> None:
                     gaussian_sigma_seconds=gaussian_sigma,
                     smoothing_pad=pad_mode,
                     seconds_bin_width=seconds_bin_width,
+                    context_scoring_seconds=context_scoring_seconds,
                     features_root=config_features_root,
                     paths=paths_cfg,
                     TR=TR,
@@ -924,6 +955,7 @@ def main() -> None:
                     gaussian_sigma_seconds=gaussian_sigma,
                     smoothing_pad=pad_mode,
                     seconds_bin_width=seconds_bin_width,
+                    context_scoring_seconds=context_scoring_seconds,
                     features_root=config_features_root,
                     paths=paths_cfg,
                     TR=TR,
@@ -1098,6 +1130,10 @@ def main() -> None:
                 "story": story_for_run,
                 "safe_name": safe_name,
                 "method": smoothing_method,
+                "context_scoring_seconds": context_scoring_seconds,
+                "context_scoring_bins": (
+                    int((result.get("context_scoring") or {}).get("bins", 1)) if not use_concat else 1
+                ),
                 "smoothing_seconds": smoothing_seconds,
                 "gaussian_sigma_seconds": gaussian_sigma,
                 "pad_mode": pad_mode,
@@ -1173,10 +1209,12 @@ def main() -> None:
         except Exception:
             pass
     if not results_df.empty:
-        dedup_cols = ["config", "story", "safe_name", "method", "smoothing_seconds"]
+        dedup_cols = ["config", "story", "safe_name", "method", "context_scoring_seconds", "smoothing_seconds"]
         existing_cols = [c for c in dedup_cols if c in results_df.columns]
         results_df = results_df.drop_duplicates(subset=existing_cols, keep="last")
-        results_df = results_df.sort_values(by=["method", "smoothing_seconds", "story", "safe_name"]).reset_index(drop=True)
+        results_df = results_df.sort_values(
+            by=["method", "context_scoring_seconds", "smoothing_seconds", "story", "safe_name"]
+        ).reset_index(drop=True)
     summary_path = figs_base / "day26_mde_smoothing_summary.csv"
     results_df.to_csv(summary_path, index=False)
     print(f"Summary saved to {summary_path}")
@@ -1216,7 +1254,15 @@ def main() -> None:
             )
     pivot_dir = ensure_dir(figs_base / "matrices")
     for metric_key, metric_label in metrics.items():
-        matrix = results_df.pivot(index="smoothing_seconds", columns="method", values=metric_key)
+        if "context_scoring_seconds" in results_df.columns and results_df["context_scoring_seconds"].nunique() > 1:
+            matrix = results_df.pivot_table(
+                index=["context_scoring_seconds", "smoothing_seconds"],
+                columns="method",
+                values=metric_key,
+                aggfunc="last",
+            )
+        else:
+            matrix = results_df.pivot(index="smoothing_seconds", columns="method", values=metric_key)
         matrix_path = pivot_dir / f"day26_{metric_key}_matrix.csv"
         matrix.to_csv(matrix_path)
         print(f"{metric_label} matrix saved to {matrix_path}")

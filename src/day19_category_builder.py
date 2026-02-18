@@ -303,6 +303,54 @@ def score_tr(
     raise ValueError(f"Unknown scoring method: {method}")
 
 
+def _score_tr_components(
+    token_payload: Sequence[Dict],
+    method: str,
+    *,
+    lexicon: Optional[Dict[str, float]] = None,
+    prototype: Optional[np.ndarray] = None,
+    prototype_norm: Optional[float] = None,
+) -> Tuple[float, float]:
+    """Return additive numerator/denominator terms for TR scoring."""
+    if not token_payload:
+        return 0.0, 0.0
+    method = method.lower()
+    if method == "count":
+        if not lexicon:
+            return 0.0, 0.0
+        total = 0.0
+        for item in token_payload:
+            weight = lexicon.get(item["word"].lower())
+            if weight is None:
+                continue
+            total += weight * item["overlap"]
+        return float(total), 1.0
+    if method == "similarity":
+        if prototype is None or prototype_norm is None or prototype_norm < EPS:
+            return 0.0, 0.0
+        num = 0.0
+        denom = 0.0
+        for item in token_payload:
+            emb = item.get("embedding")
+            if emb is None:
+                continue
+            emb_norm = item.get("embedding_norm")
+            if emb_norm is None or emb_norm < EPS:
+                continue
+            sim = float(np.dot(emb, prototype) / (emb_norm * prototype_norm))
+            num += sim * item["overlap"]
+            denom += item["overlap"]
+        return float(num), float(denom)
+    raise ValueError(f"Unknown scoring method: {method}")
+
+
+def _causal_rolling_sum(values: np.ndarray, window: int) -> np.ndarray:
+    if window <= 1:
+        return values.copy()
+    kernel = np.ones(int(window), dtype=float)
+    return np.convolve(values, kernel, mode="full")[: len(values)]
+
+
 def ensure_serializable(obj):
     if isinstance(obj, np.ndarray):
         return obj.tolist()
@@ -359,16 +407,53 @@ def score_time_series(
     category_columns: Sequence[str],
     method: str,
     index_name: str,
+    *,
+    context_bins: int = 1,
 ) -> Tuple[pd.DataFrame, np.ndarray]:
     n_bins = len(buckets)
+    context_bins = max(1, int(context_bins))
     score_matrix = np.full((n_bins, len(category_names)), np.nan, dtype=float)
     for col_idx, cat_name in enumerate(category_names):
         state = category_states[cat_name]
         lexicon = state.get("lexicon")
         prototype = state.get("prototype")
         prototype_norm = state.get("prototype_norm")
+        nums = np.zeros(n_bins, dtype=float)
+        denoms = np.zeros(n_bins, dtype=float)
+        has_tokens = np.zeros(n_bins, dtype=float)
         for bin_idx, bucket in enumerate(buckets):
-            score_matrix[bin_idx, col_idx] = score_tr(bucket, method, lexicon=lexicon, prototype=prototype, prototype_norm=prototype_norm)
+            if bucket:
+                has_tokens[bin_idx] = 1.0
+            num, denom = _score_tr_components(
+                bucket,
+                method,
+                lexicon=lexicon,
+                prototype=prototype,
+                prototype_norm=prototype_norm,
+            )
+            nums[bin_idx] = num
+            denoms[bin_idx] = denom
+
+        if context_bins > 1:
+            nums_eff = _causal_rolling_sum(nums, context_bins)
+            denoms_eff = _causal_rolling_sum(denoms, context_bins)
+            has_tokens_eff = _causal_rolling_sum(has_tokens, context_bins)
+        else:
+            nums_eff = nums
+            denoms_eff = denoms
+            has_tokens_eff = has_tokens
+
+        if method.lower() == "count":
+            vals = nums_eff
+            vals[has_tokens_eff <= 0] = np.nan
+        elif method.lower() == "similarity":
+            with np.errstate(divide="ignore", invalid="ignore"):
+                vals = nums_eff / np.maximum(denoms_eff, EPS)
+            vals[denoms_eff <= EPS] = np.nan
+            vals = np.clip(vals, -1.0, 1.0)
+        else:
+            raise ValueError(f"Unknown scoring method: {method}")
+        score_matrix[:, col_idx] = vals
     data = {
         index_name: np.arange(n_bins, dtype=int),
         "start_sec": edges[:-1],
@@ -523,6 +608,7 @@ def generate_category_time_series(
     paths: Dict[str, Any],
     TR: float,
     save_outputs: bool = True,
+    context_scoring_seconds: float = 0.0,
 ) -> Dict[str, Any]:
     if not subject or not story:
         raise ValueError("Subject and story must be provided.")
@@ -732,6 +818,10 @@ def generate_category_time_series(
     seconds_bin_width = float(seconds_bin_width)
     if seconds_bin_width <= 0:
         raise ValueError("seconds_bin_width must be positive.")
+    context_scoring_seconds = max(0.0, float(context_scoring_seconds))
+    context_bins = (
+        max(1, int(math.ceil(context_scoring_seconds / seconds_bin_width))) if context_scoring_seconds > 0 else 1
+    )
     smoothing_method = str(smoothing_method or "moving_average").lower()
     gaussian_sigma_seconds = gaussian_sigma_seconds if gaussian_sigma_seconds not in (None, "") else None
     smoothing_pad = str(smoothing_pad or "edge").lower()
@@ -789,6 +879,7 @@ def generate_category_time_series(
         category_columns,
         category_score_method,
         index_name="bin_index",
+        context_bins=context_bins,
     )
     canonical_values_raw = canonical_matrix.copy()
     smoothing_kernel = build_smoothing_kernel(
@@ -889,6 +980,11 @@ def generate_category_time_series(
         "pad_mode": smoothing_pad,
         "bin_width_seconds": seconds_bin_width,
     }
+    context_scoring_meta = {
+        "seconds": float(context_scoring_seconds),
+        "bins": int(context_bins),
+        "effective_seconds": float(context_bins * seconds_bin_width),
+    }
 
     return {
         "subject": subject,
@@ -910,6 +1006,7 @@ def generate_category_time_series(
         "canonical_edges": canonical_edges,
         "tr_edges": tr_edges,
         "smoothing": smoothing_meta,
+        "context_scoring": context_scoring_meta,
         "output_root": output_root,
         "canonical_root": canonical_root,
         "trimmed_df": trimmed_df,
